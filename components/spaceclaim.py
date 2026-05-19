@@ -5,6 +5,8 @@ from typing import List
 import math
 import gmsh
 from pathlib import Path
+import shutil
+import meshio
 
 
 def launch_modeler():
@@ -104,11 +106,36 @@ def change_width(design, modeler, width_mm: float):
 # ---------------------------------------------------------------------------
 # Main entry point used by the pipeline
 # ---------------------------------------------------------------------------
+def _close_all_open_documents(modeler):
+    """Close ALL documents still open in the modeler to ensure a clean state.
+
+    SpaceClaim can hold multiple open documents simultaneously. The previous
+    implementation only closed the single 'active' design, leaving any other
+    open documents (e.g. from a prior generate_geometry() call inside
+    run_full_simulation()) in a dirty in-memory state. This caused
+    _detect_bolt_faces() to see already-modified geometry on the very next
+    generate_inference_geometry() call, so no faces matched the original
+    radius/height and RuntimeError was raised.
+
+    The fix: loop until get_active_design() returns None, closing every
+    document one by one.
+    """
+    max_attempts = 2  # guard against an infinite loop
+    for _ in range(max_attempts):
+        try:
+            design = modeler.get_active_design()
+            if design is None:
+                break
+            design.close()
+        except Exception:
+            break
 
 def generate_geometry(modeler, base_scdoc: Path,
                       plate_thickness_mm: float, bolt_radius_mm: float,
                       hole_dia_mm: float, hole_offset_mm: float, width_mm: float,
                       export_path: Path, file_name: str) -> Path:
+    
+    _close_all_open_documents(modeler=modeler)
     design = open_design(modeler, base_scdoc)
 
     bolt_faces = _detect_bolt_faces(design, radius_mm=bolt_radius_mm,
@@ -180,9 +207,14 @@ def generate_inference_geometry(modeler, base_scdoc: Path,
     # `except Exception: pass` — meaning the previous document was never
     # actually closed, leaving the modeler in a dirty state on iteration 2+.
     
+    #Additional Fix
     
+    tmp_scdoc = export_path / "_tmp_inference_base.scdocx"
+    shutil.copy2(base_scdoc, tmp_scdoc)
 
-    design = open_design(modeler, base_scdoc)
+    _close_all_open_documents(modeler=modeler)
+
+    design = open_design(modeler, tmp_scdoc)
 
     bolt_faces = _detect_bolt_faces(design, radius_mm=bolt_radius_mm,
                                     height_mm=plate_thickness_mm)
@@ -200,5 +232,67 @@ def generate_inference_geometry(modeler, base_scdoc: Path,
     stl_path = export_stl_via_step(design, export_path, file_name)
 
     design.close()
+    _close_all_open_documents(modeler=modeler)
+
+    try:
+        tmp_scdoc.unlink()
+    except Exception:
+        pass
 
     return stl_path
+
+
+def export_vtu_via_step(design, export_path: Path, file_name: str) -> Path:
+
+    # -------------------------------------------------
+    # Export STEP
+    # -------------------------------------------------
+    step_dir = export_path / "step"
+    step_dir.mkdir(parents=True, exist_ok=True)
+
+    design.export_to_step(str(step_dir))
+
+    step_files = list(step_dir.glob("*.stp")) + list(step_dir.glob("*.step"))
+
+    if not step_files:
+        raise FileNotFoundError(
+            f"No STEP file found in {step_dir} after export."
+        )
+
+    step_path = step_files[0]
+
+    # -------------------------------------------------
+    # Output paths
+    # -------------------------------------------------
+    msh_path = export_path / "mesh_candidate.msh"
+    vtu_path = export_path / "mesh_candidate.vtu"
+
+    # -------------------------------------------------
+    # Generate volumetric tetra mesh
+    # -------------------------------------------------
+    gmsh.initialize(interruptible=False)
+
+    try:
+        gmsh.open(str(step_path))
+
+        # 3D tetrahedral mesh
+        gmsh.model.mesh.generate(3)
+
+        # Save Gmsh mesh
+        gmsh.write(str(msh_path))
+
+    finally:
+        gmsh.finalize()
+
+    # -------------------------------------------------
+    # Convert MSH -> VTU
+    # -------------------------------------------------
+    mesh = meshio.read(str(msh_path))
+
+    meshio.write(
+        str(vtu_path),
+        mesh,
+        binary=True
+    )
+
+    return vtu_path
